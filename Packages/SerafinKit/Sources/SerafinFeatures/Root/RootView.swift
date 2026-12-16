@@ -11,6 +11,9 @@ public struct RootView: View {
     @Environment(AppLock.self) private var lock: AppLock?
     @Environment(AppRequests.self) private var requests: AppRequests?
     @AppStorage(Accent.storageKey) private var accent = Accent.standard
+    @AppStorage(Accent.everywhereKey) private var themeEverywhere = true
+    @AppStorage(Accent.backgroundsKey) private var themeBackgrounds = true
+    @State private var musicFavourites = MusicFavourites()
 
     /// Creates the root view. It expects the app's ``AppSession`` in the environment.
     public init() {}
@@ -32,6 +35,10 @@ public struct RootView: View {
                     )
                     .environment(\.media, media)
                     .environment(\.artwork, session.artwork)
+                    .environment(\.audioLibrary, library)
+                    .environment(session.audio)
+                    .environment(session.audioDownloads)
+                    .environment(musicFavourites)
                     .environment(session.downloads)
                     .environment(
                         \.signInEnded,
@@ -47,9 +54,12 @@ public struct RootView: View {
         // The accent chosen in Settings, for system controls and for the controls that set their own tint.
         .tint(accent.color)
         .environment(\.accent, accent.color)
+        .environment(\.themeEverywhere, themeEverywhere)
+        .environment(\.themeBackgrounds, themeBackgrounds)
         // No scroll bar anywhere, in any direction. Sheets don't take this from here, so each sets it too.
         .scrollIndicators(.never)
         .modifier(AddressCheck())
+        .modifier(BackgroundWarming())
         .appLock(lock)
         // Here rather than on the tabs, so a result tapped while the app is still starting isn't lost.
         .onContinueUserActivity(CSSearchableItemActionType) { activity in
@@ -106,13 +116,36 @@ private struct AddressCheck: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     private let network = NetworkWatcher.shared
 
+    @State private var lastUnreachableCheck = Date.distantPast
+
     func body(content: Content) -> some View {
         content.task(id: trigger) {
             guard let trigger, trigger.isActive, trigger.connection.isOnline, trigger.isPlayerIdle else { return }
             // A network the device has just joined can take a moment to carry anything.
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled else { return }
-            await session.checkAddress(prefersLocal: trigger.connection.prefersLocalAddresses)
+            await session.checkAddress(
+                prefersLocal: trigger.connection.prefersLocalAddresses,
+                network: trigger.connection.fingerprint.isEmpty ? nil : trigger.connection.fingerprint)
+        }
+        // A request to the home address that can't get through means the device has left home, even before the
+        // network says so: look again at once, but not more than every ten seconds.
+        .onReceive(NotificationCenter.default.publisher(for: RequestLog.homeAddressUnreachable)) { _ in
+            guard let trigger, trigger.isActive, trigger.isPlayerIdle,
+                Date().timeIntervalSince(lastUnreachableCheck) > 10
+            else { return }
+            lastUnreachableCheck = Date()
+            Task {
+                await session.checkAddress(
+                    prefersLocal: trigger.connection.prefersLocalAddresses,
+                    network: trigger.connection.fingerprint.isEmpty ? nil : trigger.connection.fingerprint)
+            }
+        }
+        .onChange(of: session.account?.server.url, initial: true) { _, url in
+            NetworkConditions.shared.serverAddress(url)
+        }
+        .onChange(of: session.isPlayerIdle, initial: true) { _, idle in
+            NetworkConditions.shared.streamingVideo(!idle)
         }
     }
 
@@ -136,7 +169,8 @@ private struct AddressCheck: ViewModifier {
 /// Home, Library and Search tabs, with a sidebar on iPad. Settings opens as a sheet from the profile button on each
 /// tab's first screen, as in Apple's media apps.
 struct MainTabs: View {
-    @State private var selection = AppTab.home
+    // Kept for the scene, so the app opens on the tab it was left on after iOS closes it in the background.
+    @SceneStorage("selectedTab") private var selection = AppTab.home
     @State private var paths = TabPaths()
     @State private var showsSettings = false
     @State private var settingsPath: [Route] = []
@@ -192,12 +226,24 @@ struct MainTabs: View {
                 systemImage: "square.grid.2x2",
                 value: AppTab.library
             ) {
-                TabStack(path: $paths.library) { LibrariesView() }
+                TabStack(path: $paths.library) { LibrariesView().themeBackground() }
             }
-            // Tabs that only some servers can fill, such as Live TV and Music, go here, between Library and Search, in
-            // the phases that build them.
+            Tab(
+                String(localized: "Music", bundle: .module, comment: "Title of the music tab."),
+                systemImage: "music.note",
+                value: AppTab.music
+            ) {
+                MusicTab()
+            }
+            Tab(
+                String(localized: "Books", bundle: .module, comment: "Title of the books tab."),
+                systemImage: "headphones",
+                value: AppTab.books
+            ) {
+                BooksTab()
+            }
             Tab(value: AppTab.search, role: .search) {
-                TabStack(path: $paths.search) { SearchView() }
+                TabStack(path: $paths.search) { SearchView().themeBackground() }
             }
         }
         .tabViewStyle(.sidebarAdaptable)
@@ -223,6 +269,7 @@ struct MainTabs: View {
         )
         .environment(\.searchRequest, searchRequest)
         .modifier(TabChrome(playback: playback, playerZoom: playerZoom))
+        .modifier(AudioChrome(playback: playback))
         .environment(\.playerZoomNamespace, playerZoom)
         .environment(playback)
         .environment(actions)
@@ -352,9 +399,11 @@ private struct TabShortcuts: View {
 }
 
 /// The app's tabs.
-enum AppTab: Hashable {
+enum AppTab: String, Hashable {
     case home
     case library
+    case music
+    case books
     case search
 }
 
@@ -370,6 +419,8 @@ struct TabPaths: Equatable {
             case .home: home
             case .library: library
             case .search: search
+            // The audio tabs keep their own screens; a page asked for there opens on Home.
+            case .music, .books: []
             }
         }
         set {
@@ -377,6 +428,7 @@ struct TabPaths: Equatable {
             case .home: home = newValue
             case .library: library = newValue
             case .search: search = newValue
+            case .music, .books: break
             }
         }
     }
@@ -385,6 +437,7 @@ struct TabPaths: Equatable {
     ///
     /// - Returns: The tab to show.
     mutating func show(_ id: String, from tab: AppTab) -> AppTab {
+        let tab = tab == .music || tab == .books ? AppTab.home : tab
         if self[tab].last != .item(id: id) {
             self[tab].append(.item(id: id))
         }
@@ -522,6 +575,41 @@ private struct TabChrome: ViewModifier {
                     PlayerView()
                         .environment(playback)
                 }
+        #endif
+    }
+}
+
+/// The audio mini player above the tab bar while music or a book plays, the full audio player it opens, and the
+/// pause when a video starts.
+private struct AudioChrome: ViewModifier {
+    let playback: PlaybackCoordinator
+    @Environment(AudioEngine.self) private var audio: AudioEngine?
+    @State private var showsPlayer = false
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+            content
+                .tabViewBottomAccessory(isEnabled: audio?.isActive == true) {
+                    if let audio {
+                        AudioMiniPlayer(audio: audio, showsPlayer: $showsPlayer)
+                    }
+                }
+                .sheet(isPresented: $showsPlayer) {
+                    if let audio {
+                        AudioPlayerView(audio: audio)
+                            .presentationDragIndicator(.hidden)
+                    }
+                }
+                // Music and books pause for a video, which takes the audio over.
+                .onChange(of: playback.isPlayerPresented) { _, presented in
+                    if presented { audio?.pause() }
+                }
+                // A book may keep the screen on while it plays, as chosen in Settings.
+                .onChange(of: audio?.isPlaying == true && audio?.kind == .audiobook, initial: true) { _, bookPlaying in
+                    UIApplication.shared.isIdleTimerDisabled = bookPlaying && BookPreferences.keepAwake
+                }
+        #else
+            content
         #endif
     }
 }

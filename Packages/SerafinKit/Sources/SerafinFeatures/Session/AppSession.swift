@@ -30,6 +30,10 @@ import os
     public private(set) var artwork: Artwork?
     /// Plays the current account's movies and episodes, or nil when no one is signed in.
     public private(set) var player: PlayerEngine?
+    /// Plays the current account's music and audiobooks, or nil when no one is signed in.
+    public private(set) var audio: AudioEngine?
+    /// The songs and audiobooks saved on this device for the signed-in account.
+    public private(set) var audioDownloads: AudioDownloads?
     /// The current account's downloads, or nil when no one is signed in or the session has no downloads, as in
     /// previews.
     private(set) var downloads: DownloadCenter?
@@ -140,16 +144,26 @@ import os
     ///
     /// - Parameter prefersLocal: Whether home addresses come first, as on Wi-Fi or a wired network, rather than
     ///   remote ones, as on cellular.
-    public func checkAddress(prefersLocal: Bool) async {
-        guard let account, account.server.addresses.count > 1, isPlayerIdle else { return }
+    /// - Parameter network: Tells the network the device is on from others, so the address that won on it last time
+    ///   is used at once, before the addresses have answered.
+    public func checkAddress(prefersLocal: Bool, network: String? = nil) async {
+        guard let first = account, first.server.addresses.count > 1, isPlayerIdle else { return }
+        let serverID = first.server.id
+        if let network, let remembered = AddressMemory.address(of: serverID, on: network),
+            first.server.addresses.contains(remembered), remembered != first.server.url
+        {
+            _ = try? await changing { try await accounts.useAddress(remembered, forServer: serverID) }
+        }
+        guard let account, account.server.id == serverID else { return }
+        guard let best = await accounts.bestAddress(ofServer: serverID, prefersLocal: prefersLocal) else { return }
+        if let network { AddressMemory.remember(best, of: serverID, on: network) }
         guard
-            let best = await accounts.bestAddress(ofServer: account.server.id, prefersLocal: prefersLocal),
-            best != account.server.url,
+            best != self.account?.server.url,
             // Something may have started playing, or another account been chosen, while the addresses answered.
             isPlayerIdle, self.account?.key == account.key
         else { return }
         do {
-            _ = try await changing { try await accounts.useAddress(best, forServer: account.server.id) }
+            _ = try await changing { try await accounts.useAddress(best, forServer: serverID) }
         } catch {
             Self.logger.error("Could not move to another address: \(error.localizedDescription, privacy: .private)")
         }
@@ -317,6 +331,27 @@ import os
                 )
             }
         }
+        // The same account at another address keeps playing; another account starts afresh.
+        if keepingDownloads, let audio {
+            audio.reconnect(client: client, artwork: artwork)
+            audioDownloads?.reconnect(client: client)
+        } else {
+            audio?.stop()
+            let engine = AudioEngine(client: client, userID: current.user.id, artwork: artwork)
+            audio = engine
+            let saved = AudioDownloads.directory(serverID: current.server.id, userID: current.user.id)
+                .map { AudioDownloads(client: client, userID: current.user.id, directory: $0) }
+            audioDownloads = saved
+            engine.localFile = { [weak saved] id in saved?.fileURL(for: id) }
+            engine.savedDetails = { [weak saved] id in saved?.savedItem(id) }
+            // Listens go to the server's log for On Repeat; a failed write just loses that one listen.
+            engine.onListen = { [weak self] songID in
+                guard let library = self?.library else { return }
+                Task { try? await library.recordListen(songID) }
+            }
+            // The music queue from last time comes back, paused where it was.
+            Task { await engine.restoreMusicSession() }
+        }
         player = PlayerEngine(
             client: client,
             userID: current.user.id,
@@ -331,6 +366,8 @@ import os
         library = nil
         artwork = nil
         player = nil
+        audio?.stop()
+        audio = nil
         downloads = nil
         state = .signedOut
         await previous?.stop()
@@ -379,3 +416,21 @@ import os
         }
     }
 #endif
+
+/// The address each server answered best at on each network the device has been on, so joining one again moves
+/// straight to it.
+enum AddressMemory {
+    private static let key = "app.getserafin.serafin.addressMemory"
+
+    static func address(of serverID: String, on network: String) -> URL? {
+        (UserDefaults.standard.dictionary(forKey: key)?["\(serverID)|\(network)"] as? String).flatMap(URL.init)
+    }
+
+    static func remember(_ address: URL, of serverID: String, on network: String) {
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        all["\(serverID)|\(network)"] = address.absoluteString
+        // A handful of networks is plenty; the oldest go first.
+        if all.count > 30 { all.removeValue(forKey: all.keys.sorted().first!) }
+        UserDefaults.standard.set(all, forKey: key)
+    }
+}

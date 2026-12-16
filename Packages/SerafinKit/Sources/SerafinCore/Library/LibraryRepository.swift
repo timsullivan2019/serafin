@@ -26,7 +26,7 @@ public actor LibraryRepository {
     /// The user the library belongs to.
     public nonisolated let userID: String
 
-    private let client: JellyfinClient
+    let client: JellyfinClient
     private let errors: ServerErrors
     private var cache: ResponseCache
     /// Goes up whenever the cache is emptied, so a read that started before then doesn't keep its answer.
@@ -35,19 +35,25 @@ public actor LibraryRepository {
     private var reads: [String: SharedRead] = [:]
     /// Where this account's last Home is kept, or nil to keep none.
     private let homeSnapshots: HomeSnapshotStore.Slot?
+    /// Where answers are kept between launches, or nil to keep none.
+    private let disk: DiskResponseCache?
+    /// The keys being fetched again behind an answer already shown.
+    private var refreshing: Set<String> = []
 
     init(
         client: JellyfinClient,
         userID: String,
         errors: ServerErrors,
         cacheLifetime: Duration = LibraryRepository.defaultCacheLifetime,
-        homeSnapshots: HomeSnapshotStore.Slot? = nil
+        homeSnapshots: HomeSnapshotStore.Slot? = nil,
+        responsesDirectory: URL? = nil
     ) {
         self.client = client
         self.userID = userID
         self.errors = errors
         self.cache = ResponseCache(lifetime: cacheLifetime)
         self.homeSnapshots = homeSnapshots
+        self.disk = responsesDirectory.map { DiskResponseCache(directory: $0) }
     }
 
     // MARK: - Home
@@ -219,6 +225,33 @@ public actor LibraryRepository {
         }
     }
 
+    /// Loads the details of several items in one request, and keeps each as ``item(id:)`` would, so their screens open
+    /// at once. One round trip for the lot, rather than one each, which matters most over the remote connection.
+    /// Items whose details are already fresh are left out.
+    public func prefetchItems(ids: [String]) async {
+        let wanted = ids.filter { id in
+            guard ItemID.isPlain(id) else { return false }
+            let request = Paths.getItem(itemID: id, userID: userID)
+            return (cache.value(for: ResponseCache.key(request.url, request.query)) as BaseItemDto?) == nil
+        }
+        guard !wanted.isEmpty else { return }
+        var parameters = Paths.GetItemsParameters(userID: userID)
+        parameters.ids = wanted
+        parameters.fields = ItemFields.allCases
+        parameters.enableUserData = true
+        let generation = cacheGeneration
+        guard let items = try? await client.send(Paths.getItems(parameters: parameters)).value.items,
+            generation == cacheGeneration
+        else { return }
+        for item in items {
+            guard let id = item.id else { continue }
+            let request = Paths.getItem(itemID: id, userID: userID)
+            let key = ResponseCache.key(request.url, request.query)
+            cache.store(item, for: key)
+            disk?.store(item, for: key)
+        }
+    }
+
     /// A show's seasons, in the server's order, which puts Specials first, with how many episodes each has.
     public func seasons(series seriesID: String) async throws -> [BaseItemDto] {
         var parameters = Paths.GetSeasonsParameters(userID: userID)
@@ -361,7 +394,7 @@ public actor LibraryRepository {
         return try await changing { try await client.send(request).value }
     }
 
-    /// Forgets every cached answer, so the next reads ask the server. Pull to refresh calls this first.
+    /// Marks every cached answer as no longer fresh, so the next reads show it and ask the server behind it.
     public func clearCache() {
         emptyCache()
     }
@@ -547,15 +580,47 @@ public actor LibraryRepository {
     ///   - statuses: What particular HTTP statuses mean for this request, beyond a 401 meaning the user's sign-in
     ///     is no longer accepted.
     ///   - load: Sends the request.
-    private func cached<Value: Sendable>(
+    func cached<Value: Sendable>(
+        _ url: URL?,
+        _ query: [(String, String?)]?,
+        statuses: [Int: SerafinError] = [:],
+        _ load: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try await cachedInMemory(url, query, statuses: statuses, load, saved: nil)
+    }
+
+    /// ``cached(_:_:statuses:_:)`` for an answer that can be saved, which is kept on the device too, so a screen
+    /// shows it straight away after the app is opened again while the server is asked behind it.
+    func cached<Value: Codable & Sendable>(
         _ url: URL?,
         _ query: [(String, String?)]?,
         statuses: [Int: SerafinError] = [:],
         _ load: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         let key = ResponseCache.key(url, query)
+        if let disk, (cache.staleValue(for: key) as Value?) == nil, let saved: Value = disk.value(for: key) {
+            cache.storeStale(saved, for: key)
+        }
+        let disk = self.disk
+        return try await cachedInMemory(url, query, statuses: statuses, load) { value in disk?.store(value, for: key) }
+    }
+
+    private func cachedInMemory<Value: Sendable>(
+        _ url: URL?,
+        _ query: [(String, String?)]?,
+        statuses: [Int: SerafinError],
+        _ load: @escaping @Sendable () async throws -> Value,
+        saved: (@Sendable (Value) -> Void)?
+    ) async throws -> Value {
+        let key = ResponseCache.key(url, query)
         if let value: Value = cache.value(for: key) {
             return value
+        }
+        // An older answer is shown now, and the server asked behind it for next time, unless the caller needs what the
+        // server says now, as after a change or a pull to refresh.
+        if !Self.freshReads, ContinuousClock.now >= freshUntil, let stale: Value = cache.staleValue(for: key) {
+            refresh(key, load, saved: saved)
+            return stale
         }
         let read: SharedRead
         let caller: Int
@@ -584,20 +649,94 @@ public actor LibraryRepository {
         guard let value = answer as? Value else { throw SerafinError.unexpectedResponse(status: nil) }
         if read.generation == cacheGeneration {
             cache.store(value, for: key)
+            saved?(value)
         }
         return value
     }
 
+    /// Asks the server again for an answer already shown, keeping the new one for the next read. A failure keeps
+    /// the old answer.
+    private func refresh<Value: Sendable>(
+        _ key: String, _ load: @escaping @Sendable () async throws -> Value, saved: (@Sendable (Value) -> Void)?
+    ) {
+        guard !refreshing.contains(key) else { return }
+        refreshing.insert(key)
+        let generation = cacheGeneration
+        // The older answer is already on screen, so asking again waits until nothing the user is waiting for is on
+        // its way, rather than crowding the connection while a screen opens. The same answer isn't asked for again
+        // within half a minute.
+        Task {
+            let ran = await LoadScheduler.shared.run(.next, key: "refresh:\(key)", cooldown: .seconds(30)) {
+                let value = try? await load()
+                await self.finishRefresh(key, value, generation: generation, saved: saved)
+            }
+            if !ran { self.refreshing.remove(key) }
+        }
+    }
+
+    private func finishRefresh<Value: Sendable>(
+        _ key: String, _ value: Value?, generation: Int, saved: (@Sendable (Value) -> Void)?
+    ) {
+        refreshing.remove(key)
+        guard let value, generation == cacheGeneration else { return }
+        cache.store(value, for: key)
+        saved?(value)
+        announceRefresh()
+    }
+
+    /// Posted a moment after answers shown from the cache have been replaced by fresh ones from the server, so screens
+    /// showing them can read them again. The object is the user's ID.
+    public static let didRefresh = Notification.Name("app.getserafin.serafin.libraryDidRefresh")
+
+    /// Whether reads in the current task skip answers that are no longer fresh and wait for the server.
+    @TaskLocal public static var freshReads = false
+
+    /// Runs `work` with reads that wait for the server rather than showing older answers, as for pull to refresh.
+    public static func readingFresh<T>(
+        isolation: isolated (any Actor)? = #isolation, _ work: () async throws -> T
+    ) async rethrows -> T {
+        try await $freshReads.withValue(true, operation: work, isolation: isolation)
+    }
+
+    private var announceTask: Task<Void, Never>?
+
+    /// Announces refreshed answers once, after a burst of them has settled.
+    private func announceRefresh() {
+        announceTask?.cancel()
+        let userID = userID
+        announceTask = Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            await MainActor.run { NotificationCenter.default.post(name: Self.didRefresh, object: userID) }
+        }
+    }
+
     /// Sends a change and empties the cache, since a change shows up in many lists.
-    private func changing<Value: Sendable>(_ send: () async throws -> Value) async throws -> Value {
+    func changing<Value: Sendable>(_ send: () async throws -> Value) async throws -> Value {
         let value = try await sending(statuses: [404: .notFound], send)
         emptyCache()
         return value
     }
 
-    /// Forgets every cached answer, and has the reads on their way leave theirs out.
+    /// Marks every cached answer as no longer fresh, and has the reads on their way leave theirs out. Screens still
+    /// open straight away with what they showed, and the server's answers replace it behind them. Reads that need the
+    /// server's answer, as after a change, use ``readingFresh(_:)``.
     private func emptyCache() {
+        cache.expireAll()
+        cacheGeneration += 1
+        freshUntil = .now.advanced(by: Self.freshWindow)
+    }
+
+    /// How long after a change or a refresh reads wait for the server rather than showing what was there before:
+    /// long enough for the screens that asked to load again.
+    static let freshWindow = Duration.seconds(15)
+    /// Until when reads wait for the server.
+    private var freshUntil = ContinuousClock.now
+
+    /// Forgets every answer, in memory and on the device, as Clear Cache in Settings does.
+    public func removeEverything() {
         cache.removeAll()
+        disk?.removeAll()
         cacheGeneration += 1
     }
 
